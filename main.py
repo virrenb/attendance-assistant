@@ -2,6 +2,21 @@ from math import floor
 
 subjects = {}
 
+import json
+import os
+
+FILENAME = "data.json"
+
+
+def save_data():
+    with open(FILENAME, "w") as f:
+        json.dump(subjects, f, indent=2)
+
+
+def load_data():
+    if os.path.exists(FILENAME):
+        with open(FILENAME, "r") as f:
+            subjects.update(json.load(f))
 
 def add_subject(name):
     subjects[name] = {"attended": 0, "total": 0}
@@ -85,6 +100,52 @@ def main():
             else:
                 print("That subject doesn't exist.")
         elif choice == "5":
+            print("Bye!")
+            break
+        else:
+            print("Invalid choice, try again.")
+
+
+def main():
+    load_data()                         
+    while True:
+        print("\n--- Attendance Assistant ---")
+        print("1. Add subject")
+        print("2. Mark class")
+        print("3. View all")
+        print("4. Remove subject")
+        print("5. Quit")
+        choice = input("Choose an option: ")
+
+        if choice == "1":
+            name = input("Subject name: ")
+            if name in subjects:
+                print(f"{name} already exists.")
+            else:
+                add_subject(name)
+                save_data()             
+                print(f"Added {name}.")
+        elif choice == "2":
+            name = input("Subject name: ")
+            if name not in subjects:
+                print("That subject doesn't exist.")
+                continue
+            answer = input("Were you present? (y/n): ")
+            mark_class(name, answer.lower() == "y")
+            save_data()                 
+            print("Saved.")
+        elif choice == "3":
+            show_all()
+        elif choice == "4":
+            name = input("Subject to remove: ")
+            if name in subjects:
+                del subjects[name]
+                save_data()              
+                print(f"Removed {name}.")
+            else:
+                print("That subject doesn't exist.")
+        elif choice == "5":
+            save_data()                  
             print("Bye!")
             break
         else:
