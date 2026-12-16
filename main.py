@@ -80,6 +80,8 @@ def show_deadlines():
             status = f"OVERDUE by {-days_left} day(s)"
         elif days_left == 0:
             status = "due TODAY"
+        elif days_left <= 2:
+            status = f"!! due in {days_left} day(s) !!"
         else:
             status = f"due in {days_left} day(s)"
         print(f"{d['title']} ({d['subject']}) - {d['due']} - {status}")
