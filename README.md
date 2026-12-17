@@ -16,8 +16,9 @@ Built in Python with no external dependencies (pytest is only needed for the tes
 - **Deadlines** sorted by date, with `OVERDUE`, `due TODAY`, and a 48-hour warning
 - **Weekly timetable**: assign subjects to weekdays, then mark all of today's
   classes in one go
-- **Canvas sync**: imports your courses and every unsubmitted assignment due
-  date from Canvas, updates changed dates, and clears ones you have submitted
+- **Canvas sync**: imports every unsubmitted assignment due date from Canvas,
+  labelled with its course code (like `MATH 1241`), updates changed dates, and
+  clears ones you have submitted
 - **Saved automatically** to a local `data.json` file
 
 ## Run it
@@ -49,6 +50,11 @@ Example:
    ```
 
 3. Sync from the menu (option 11) or run `python3 canvas_sync.py`.
+
+Syncing only adds deadlines. It doesn't add attendance subjects, because
+Canvas also lists things you don't attend, like orientation modules. To track
+attendance for a class, add it as a subject with its course code (for example
+`MATH 1241`) so it matches its Canvas deadlines.
 
 The Canvas address is set by `BASE_URL` at the top of `canvas_sync.py`.
 Times from Canvas are in UTC and are converted to your local date, so an

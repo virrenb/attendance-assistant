@@ -34,7 +34,7 @@ def run(data, fake):
 
 def basic_canvas():
     return FakeCanvas(
-        courses=[{"id": 1, "name": "ITCS 1212"},
+        courses=[{"id": 1, "name": "202680-Fall 2026-ITSC-1212-Intro to Computer Science I"},
                  {"id": 2, "name": "Old Course", "access_restricted_by_date": True}],
         assignments={
             (1, "future"): [
@@ -56,10 +56,10 @@ def test_sync_imports_unsubmitted_dated_assignments():
     data = logic.new_data()
     counts = run(data, basic_canvas())
     assert counts["added"] == 2
-    assert counts["new_subjects"] == ["ITCS 1212"]
+    assert {d["subject"] for d in data["deadlines"]} == {"ITSC 1212"}
     titles = sorted(d["title"] for d in data["deadlines"])
     assert titles == ["Lab 3", "Lab 4"]          # submitted, undated, restricted skipped
-    assert "Old Course" not in data["subjects"]
+    assert data["subjects"] == {}               # no attendance subjects created
 
 
 def test_second_sync_makes_no_duplicates():
@@ -85,7 +85,8 @@ def test_submitted_later_is_removed_but_manual_deadlines_stay():
     data = logic.new_data()
     fake = basic_canvas()
     run(data, fake)
-    logic.add_deadline(data, "My own reminder", "ITCS 1212", "2026-12-30")
+    logic.add_subject(data, "ITSC 1212")
+    logic.add_deadline(data, "My own reminder", "ITSC 1212", "2026-12-30")
     fake.assignments[(1, "future")][0]["submission"]["workflow_state"] = "submitted"
     counts = run(data, fake)
     assert counts["removed"] == 1
@@ -95,11 +96,10 @@ def test_submitted_later_is_removed_but_manual_deadlines_stay():
 
 def test_existing_subject_keeps_its_attendance():
     data = logic.new_data()
-    logic.add_subject(data, "ITCS 1212")
-    logic.mark_class(data, "ITCS 1212", True)
-    counts = run(data, basic_canvas())
-    assert counts["new_subjects"] == []
-    assert data["subjects"]["ITCS 1212"] == {"attended": 1, "total": 1}
+    logic.add_subject(data, "ITSC 1212")
+    logic.mark_class(data, "ITSC 1212", True)
+    run(data, basic_canvas())
+    assert data["subjects"] == {"ITSC 1212": {"attended": 1, "total": 1}}
 
 
 def test_failure_halfway_leaves_data_untouched():
@@ -113,6 +113,22 @@ def test_failure_halfway_leaves_data_untouched():
     with pytest.raises(canvas_sync.CanvasError):
         run(data, broken)
     assert data == logic.new_data()
+
+
+@pytest.mark.parametrize("course, expected", [
+    ({"name": "202680-Fall 2026-MATH-1241-001-Calculus I"}, "MATH 1241"),
+    ({"name": "202680-Fall 2026-ITSC-1212-Intro to Computer Science I_Combined"},
+     "ITSC 1212"),
+    ({"name": "202710-Spring 2027-Preparation Modules for CHEM 1251_Combined"},
+     "CHEM 1251"),
+    ({"name": "ITCS 1212"}, "ITCS 1212"),
+    ({"name": "Intro Stuff", "course_code": "202680-WRDS-1103-015-12662"},
+     "WRDS 1103"),
+    ({"name": "202680-Fall 2026-Study Skills Workshop"}, "Study Skills Workshop"),
+    ({"name": "First-Year New Student Modules"}, "First-Year New Student Modules"),
+])
+def test_short_course_name(course, expected):
+    assert canvas_sync.short_course_name(course) == expected
 
 
 def test_next_link_parsing():

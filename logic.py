@@ -182,9 +182,9 @@ def find_deadline(data, source_id):
 def sync_deadline(data, source_id, title, subject, due_text):
     """Add or update an imported deadline, without making duplicates.
 
-    Returns "added", "updated" or "unchanged".
+    The subject is just a label here: it doesn't have to be one of your
+    attendance subjects. Returns "added", "updated" or "unchanged".
     """
-    get_subject(data, subject)
     parse_date(due_text)
     existing = find_deadline(data, source_id)
     if existing is None:

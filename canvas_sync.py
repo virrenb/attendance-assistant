@@ -14,6 +14,7 @@ Or from the menu: option 11
 import copy
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -88,6 +89,24 @@ def due_date_local(due_at, tz=None):
     return moment.astimezone(tz).date().isoformat()
 
 
+COURSE_CODE = re.compile(r"\b([A-Z]{2,5})[ -](\d{4})(?!\d)")
+TERM_PREFIX = re.compile(r"^\d{6}-(?:(?:Spring|Summer|Fall|Winter)[^-]*\d{4}-)?")
+
+
+def short_course_name(course):
+    """Turn Canvas's long course name into something readable.
+
+    '202680-Fall 2026-MATH-1241-001-Calculus I' becomes 'MATH 1241'.
+    If there is no course code, just drop the term prefix from the name.
+    """
+    name = (course.get("name") or "").strip()
+    for text in (name, course.get("course_code") or ""):
+        match = COURSE_CODE.search(text)
+        if match:
+            return f"{match.group(1)} {match.group(2)}"
+    return TERM_PREFIX.sub("", name).strip() or name
+
+
 def is_submitted(assignment):
     submission = assignment.get("submission") or {}
     return (submission.get("workflow_state") in ("submitted", "graded")
@@ -97,17 +116,24 @@ def is_submitted(assignment):
 def sync(data, token, fetch=fetch_all, tz=None):
     """Update data with Canvas deadlines. Returns counts of what changed.
 
+    Deadlines are labelled with the course code (like MATH 1241), but no
+    attendance subjects are created: Canvas lists things you don't attend,
+    like orientation modules. Add the classes you attend yourself; use the
+    same name and their Canvas deadlines will line up with them.
+
     Works on a copy and only writes back if everything succeeds, so a
     network error halfway through leaves your data exactly as it was.
     """
     work = copy.deepcopy(data)
-    counts = {"added": 0, "updated": 0, "unchanged": 0, "removed": 0,
-              "new_subjects": []}
+    counts = {"added": 0, "updated": 0, "unchanged": 0, "removed": 0}
     seen = set()
 
     for course in fetch("courses?enrollment_state=active&per_page=100", token):
-        name = (course.get("name") or "").strip()
-        if not name or course.get("access_restricted_by_date"):
+        if not (course.get("name") or "").strip() \
+                or course.get("access_restricted_by_date"):
+            continue
+        name = short_course_name(course)
+        if not name:
             continue
         for bucket in ("overdue", "future"):
             assignments = fetch(
@@ -120,9 +146,6 @@ def sync(data, token, fetch=fetch_all, tz=None):
                 if source_id in seen:
                     continue
                 seen.add(source_id)
-                if name not in work["subjects"]:
-                    logic.add_subject(work, name)
-                    counts["new_subjects"].append(name)
                 title = (a.get("name") or "").strip() or "Untitled"
                 result = logic.sync_deadline(work, source_id, title, name,
                                              due_date_local(a["due_at"], tz))
@@ -139,12 +162,9 @@ def sync(data, token, fetch=fetch_all, tz=None):
 
 
 def describe(counts):
-    lines = [f"Canvas sync done: {counts['added']} new, "
-             f"{counts['updated']} updated, {counts['removed']} removed, "
-             f"{counts['unchanged']} unchanged."]
-    if counts["new_subjects"]:
-        lines.append("New subjects: " + ", ".join(counts["new_subjects"]))
-    return "\n".join(lines)
+    return (f"Canvas sync done: {counts['added']} new, "
+            f"{counts['updated']} updated, {counts['removed']} removed, "
+            f"{counts['unchanged']} unchanged.")
 
 
 def main():
