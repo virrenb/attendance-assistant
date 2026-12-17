@@ -170,6 +170,48 @@ def deadline_lines(data, today=None):
     return lines
 
 
+
+def find_deadline(data, source_id):
+    """Find a deadline that was imported from somewhere else (like Canvas)."""
+    for d in data["deadlines"]:
+        if d.get("source_id") == source_id:
+            return d
+    return None
+
+
+def sync_deadline(data, source_id, title, subject, due_text):
+    """Add or update an imported deadline, without making duplicates.
+
+    Returns "added", "updated" or "unchanged".
+    """
+    get_subject(data, subject)
+    parse_date(due_text)
+    existing = find_deadline(data, source_id)
+    if existing is None:
+        data["deadlines"].append({"title": title, "subject": subject,
+                                  "due": due_text, "source_id": source_id})
+        return "added"
+    if (existing["title"], existing["subject"], existing["due"]) == \
+            (title, subject, due_text):
+        return "unchanged"
+    existing.update({"title": title, "subject": subject, "due": due_text})
+    return "updated"
+
+
+def remove_deadlines_by_source(data, prefix, keep_ids):
+    """Remove imported deadlines whose id starts with prefix and isn't in keep_ids.
+
+    Deadlines you typed in yourself have no source_id, so they are never removed.
+    Returns how many were removed.
+    """
+    before = len(data["deadlines"])
+    data["deadlines"] = [
+        d for d in data["deadlines"]
+        if not str(d.get("source_id", "")).startswith(prefix)
+        or d["source_id"] in keep_ids
+    ]
+    return before - len(data["deadlines"])
+
 # ---------- timetable ----------
 
 def add_to_timetable(data, day, subject):

@@ -6,6 +6,7 @@ and saving/loading happens in storage.py.
 
 from datetime import date
 
+import canvas_sync
 import logic
 import storage
 
@@ -21,7 +22,8 @@ MENU = """
 8. Add to timetable
 9. Mark today's classes
 10. View timetable
-11. Quit"""
+11. Sync from Canvas
+12. Quit"""
 
 
 def print_lines(lines, empty_message):
@@ -115,6 +117,14 @@ def main():
             elif choice == "10":
                 print_lines(logic.timetable_lines(data), "No timetable yet.")
             elif choice == "11":
+                try:
+                    counts = canvas_sync.sync(data, canvas_sync.get_token())
+                except canvas_sync.CanvasError as error:
+                    print(error)
+                    continue
+                storage.save_data(data)
+                print(canvas_sync.describe(counts))
+            elif choice == "12":
                 storage.save_data(data)
                 print("Bye!")
                 break

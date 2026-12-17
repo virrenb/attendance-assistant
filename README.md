@@ -16,6 +16,8 @@ Built in Python with no external dependencies (pytest is only needed for the tes
 - **Deadlines** sorted by date, with `OVERDUE`, `due TODAY`, and a 48-hour warning
 - **Weekly timetable**: assign subjects to weekdays, then mark all of today's
   classes in one go
+- **Canvas sync**: imports your courses and every unsubmitted assignment due
+  date from Canvas, updates changed dates, and clears ones you have submitted
 - **Saved automatically** to a local `data.json` file
 
 ## Run it
@@ -34,6 +36,24 @@ Example:
 - You can safely skip 2 Physics class(es).
 ```
 
+## Connect Canvas (optional)
+
+1. In Canvas, go to Account > Settings > Approved Integrations >
+   **+ New Access Token**, and copy the token.
+2. Save it in a file that Git ignores (the token is as private as a password):
+
+   ```
+   read -s CANVAS_TOKEN
+   printf '%s' "$CANVAS_TOKEN" > canvas_token.txt
+   chmod 600 canvas_token.txt
+   ```
+
+3. Sync from the menu (option 11) or run `python3 canvas_sync.py`.
+
+The Canvas address is set by `BASE_URL` at the top of `canvas_sync.py`.
+Times from Canvas are in UTC and are converted to your local date, so an
+11:59 PM deadline shows on the right day.
+
 ## How the skip calculator works
 
 If you have attended `a` of `t` classes and skip `x` more, you stay at or above
@@ -47,9 +67,11 @@ against known values.
 ```
 logic.py          all the rules and calculations (no input/print)
 storage.py        loading and saving data.json
+canvas_sync.py    importing courses and deadlines from the Canvas API
 main.py           the terminal menu
 test_logic.py     tests for the rules
 test_storage.py   tests for saving and loading
+test_canvas_sync.py  tests for the Canvas import, using a fake Canvas
 ```
 
 `logic.py` never talks to the user and never touches a file. Every function takes
@@ -80,3 +102,4 @@ python3 -m pytest
 - Working with dates (`datetime`) and validating user input
 - Writing tests with pytest, including edge cases like zero classes held
 - Using Git and GitHub with small commits
+- Calling a real REST API (Canvas) with token authentication and pagination
