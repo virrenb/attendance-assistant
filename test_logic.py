@@ -171,3 +171,204 @@ def test_already_marked_today_guard():
     assert not logic.already_marked_today(data, today=WEDNESDAY)
     logic.mark_today_done(data, today=WEDNESDAY)
     assert logic.already_marked_today(data, today=WEDNESDAY)
+
+
+# ---------- absence limits from the syllabus ----------
+
+def test_absence_limit_replaces_75_rule():
+    data = data_with("ITSC 1600", 8, 10)          # 2 absences
+    logic.set_absence_limit(data, "ITSC 1600", 3)
+    assert logic.absences(data, "ITSC 1600") == 2
+    assert logic.absences_left(data, "ITSC 1600") == 1
+    assert logic.status_label(data, "ITSC 1600") == "OK"
+    logic.mark_class(data, "ITSC 1600", False, WEDNESDAY)
+    assert logic.status_label(data, "ITSC 1600") == "WARNING"
+    logic.mark_class(data, "ITSC 1600", False, WEDNESDAY)
+    assert logic.absences_left(data, "ITSC 1600") == -1
+    assert logic.status_label(data, "ITSC 1600") == "DANGER"
+    assert "over the limit" in logic.summary_lines(data)[0]
+
+
+def test_removing_limit_goes_back_to_75_rule():
+    data = data_with("Maths", 3, 4)
+    logic.set_absence_limit(data, "Maths", 5)
+    logic.set_absence_limit(data, "Maths", None)
+    assert logic.absences_left(data, "Maths") == logic.can_skip(data, "Maths")
+
+
+@pytest.mark.parametrize("bad", [-1, 2.5, "3", True])
+def test_bad_absence_limit(bad):
+    data = data_with("Maths", 0, 0)
+    with pytest.raises(ValueError):
+        logic.set_absence_limit(data, "Maths", bad)
+
+
+def test_accept_policy_creates_subject_with_limit():
+    data = logic.new_data()
+    data["policies"]["ITSC 1600"] = {"status": "suggested", "max_absences": 3,
+                                     "sentence": "3 absences total."}
+    assert logic.pending_policies(data)[0][0] == "ITSC 1600"
+    logic.accept_policy(data, "ITSC 1600")
+    assert data["subjects"]["ITSC 1600"]["max_absences"] == 3
+    assert logic.pending_policies(data) == []
+
+
+def test_accept_no_policy_adds_nothing():
+    data = logic.new_data()
+    data["policies"]["CJUS 1511"] = {"status": "suggested", "max_absences": None,
+                                     "sentence": "No attendance policy."}
+    assert "nothing to track" in logic.accept_policy(data, "CJUS 1511")
+    assert data["subjects"] == {}
+
+
+def test_dismiss_policy():
+    data = logic.new_data()
+    data["policies"]["X"] = {"status": "suggested", "max_absences": 2}
+    logic.dismiss_policy(data, "X")
+    assert logic.pending_policies(data) == []
+
+
+# ---------- can I skip? ----------
+
+FRIDAY = date(2026, 12, 18)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("today", WEDNESDAY), ("", WEDNESDAY), ("tomorrow", date(2026, 12, 17)),
+    ("Fri", FRIDAY), ("friday", FRIDAY), ("wed", WEDNESDAY),
+    ("Monday", date(2026, 12, 21)), ("2027-01-20", date(2027, 1, 20)),
+])
+def test_parse_day(text, expected):
+    assert logic.parse_day(text, WEDNESDAY) == expected
+
+
+@pytest.mark.parametrize("text", ["fr", "someday", "2027-13-01"])
+def test_parse_day_rejects_nonsense(text):
+    with pytest.raises(ValueError):
+        logic.parse_day(text, WEDNESDAY)
+
+
+def test_skip_yes_with_absences_to_spare():
+    data = data_with("ITSC 1600", 10, 10)
+    logic.set_absence_limit(data, "ITSC 1600", 3)
+    result = logic.skip_check(data, "ITSC 1600", FRIDAY)
+    assert result["verdict"] == "yes"
+    assert "2 absence(s) left" in result["reasons"][0]
+
+
+def test_skip_careful_on_last_absence():
+    data = data_with("ITSC 1600", 8, 10)
+    logic.set_absence_limit(data, "ITSC 1600", 3)
+    assert logic.skip_check(data, "ITSC 1600", FRIDAY)["verdict"] == "careful"
+
+
+def test_skip_no_when_quiz_that_day():
+    data = data_with("MATH 1241", 10, 10)
+    logic.sync_deadline(data, "canvas:1", "Quiz 3", "MATH 1241", "2026-12-18", 5)
+    logic.sync_deadline(data, "canvas:2", "Homework 9", "MATH 1241", "2026-12-18")
+    result = logic.skip_check(data, "MATH 1241", FRIDAY)
+    assert result["verdict"] == "no"
+    assert "Quiz 3" in result["reasons"][0] and "5.0% of grade" in result["reasons"][0]
+    assert any("Homework 9" in r for r in result["reasons"])
+
+
+def test_skip_no_under_75_rule():
+    data = data_with("Maths", 3, 4)        # 75% now, a miss drops to 60%
+    assert logic.skip_check(data, "Maths", FRIDAY)["verdict"] == "no"
+
+
+def test_skip_warns_if_class_not_on_that_day():
+    data = data_with("Maths", 10, 10)
+    logic.add_to_timetable(data, "Monday", "Maths")
+    reasons = logic.skip_check(data, "Maths", FRIDAY)["reasons"]
+    assert any("isn't on your timetable for Fridays" in r for r in reasons)
+
+
+# ---------- workload ----------
+
+def test_week_load_finds_heaviest_week():
+    data = logic.new_data()
+    logic.sync_deadline(data, "c:1", "HW", "A", "2026-12-17", 2)
+    logic.sync_deadline(data, "c:2", "Test 1", "A", "2026-12-23", 15)
+    logic.sync_deadline(data, "c:3", "Essay", "B", "2026-12-24", 10)
+    logic.sync_deadline(data, "c:4", "Old", "B", "2026-12-15", 50)   # past
+    load = logic.week_load(data, WEDNESDAY, weeks=2)
+    assert [w["count"] for w in load] == [1, 2]
+    assert load[1]["weight"] == 25
+    assert load[1]["items"][0]["title"] == "Test 1"
+    lines = logic.week_load_lines(data, WEDNESDAY, weeks=2)
+    assert lines[0].startswith("This week: 1 due")
+    assert any("Week of Dec 21" in l and "heaviest" in l for l in lines)
+
+
+def test_week_load_empty():
+    assert logic.week_load_lines(logic.new_data(), WEDNESDAY) == []
+
+
+def test_deadline_lines_show_weight():
+    data = logic.new_data()
+    logic.sync_deadline(data, "c:1", "Test 1", "A", "2026-12-23", 15)
+    assert logic.deadline_lines(data, WEDNESDAY)[0].endswith("15.0% of grade")
+
+
+def test_sync_deadline_weight_change_is_an_update():
+    data = logic.new_data()
+    logic.sync_deadline(data, "c:1", "T", "A", "2026-12-23", 15)
+    assert logic.sync_deadline(data, "c:1", "T", "A", "2026-12-23", 15) == "unchanged"
+    assert logic.sync_deadline(data, "c:1", "T", "A", "2026-12-23", 20) == "updated"
+    assert logic.sync_deadline(data, "c:1", "T", "A", "2026-12-23") == "updated"
+    assert "weight" not in data["deadlines"][0]
+
+
+# ---------- habits ----------
+
+def log_week(data, day, subject, present):
+    logic.add_subject(data, subject) if subject not in data["subjects"] else None
+    logic.mark_class(data, subject, present, day)
+
+
+def test_habits_need_history():
+    data = data_with("A", 0, 0)
+    logic.mark_class(data, "A", True, WEDNESDAY)
+    assert "mark 5 more" in logic.habit_lines(data)[0]
+
+
+def test_habits_find_weak_day_and_subject():
+    data = logic.new_data()
+    mondays = [date(2026, 11, 2), date(2026, 11, 9), date(2026, 11, 16)]
+    wednesdays = [date(2026, 11, 4), date(2026, 11, 11), date(2026, 11, 18)]
+    for d in mondays:
+        log_week(data, d, "MATH 1241", False)
+    for d in wednesdays:
+        log_week(data, d, "ITSC 1600", True)
+    lines = logic.habit_lines(data)
+    assert "missed 50% of 6" in lines[0]
+    assert "Mondays are your weak spot" in lines[1]
+    assert "You miss MATH 1241 the most" in lines[2]
+
+
+def test_mark_class_logs_the_date():
+    data = data_with("A", 0, 0)
+    logic.mark_class(data, "A", False, WEDNESDAY)
+    assert data["log"] == [{"date": "2026-12-16", "subject": "A", "present": False}]
+
+
+# ---------- briefing ----------
+
+def test_briefing():
+    data = data_with("ITSC 1600", 8, 10)
+    logic.set_absence_limit(data, "ITSC 1600", 2)            # all used
+    logic.add_to_timetable(data, "Wednesday", "ITSC 1600")
+    logic.sync_deadline(data, "c:1", "Lab 4", "ITSC 1600", "2026-12-16", 3)
+    logic.sync_deadline(data, "c:2", "Test 1", "MATH 1241", "2026-12-18", 15)
+    b = logic.briefing(data, WEDNESDAY)
+    assert b["headline"] == "1 class · 1 due today · absence alert"
+    text = "\n".join(b["lines"])
+    assert "ITSC 1600: no free absences left, go" in text
+    assert "Not marked yet today." in text
+    assert "Due today: Lab 4 (ITSC 1600) - 3.0% of grade" in text
+    assert "Biggest this week: Test 1" in text
+
+
+def test_briefing_all_clear():
+    assert logic.briefing(logic.new_data(), WEDNESDAY)["headline"] == "All clear"

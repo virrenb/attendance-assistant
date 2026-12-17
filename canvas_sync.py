@@ -8,10 +8,11 @@ canvas_token.txt next to this file (that file is in .gitignore and must
 never be committed).
 
 Run on its own:   python3 canvas_sync.py
-Or from the menu: option 11
+Or from the menu: option 11 (it also syncs when the app opens)
 """
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -21,6 +22,7 @@ from datetime import datetime
 
 import logic
 import storage
+import syllabus
 
 BASE_URL = "https://instructure.charlotte.edu"
 TOKEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -51,31 +53,43 @@ def next_link(link_header):
     return None
 
 
+def open_url(url, token=None):
+    """Open a URL, turning network problems into a friendly CanvasError.
+
+    The token is only ever sent to your Canvas site, never to other websites.
+    """
+    headers = {}
+    if token and url.startswith(BASE_URL + "/"):
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        return urllib.request.urlopen(
+            urllib.request.Request(url, headers=headers), timeout=20)
+    except urllib.error.HTTPError as error:
+        if error.code == 401:
+            raise CanvasError("Canvas rejected the token. It may be wrong "
+                              "or expired, so generate a new one.")
+        raise CanvasError(f"Canvas returned an error ({error.code}).")
+    except urllib.error.URLError as error:
+        reason = str(error.reason)
+        if "CERTIFICATE_VERIFY_FAILED" in reason:
+            raise CanvasError(
+                "Python can't verify Canvas's security certificate. On a "
+                "Mac with Python from python.org, open the 'Install "
+                "Certificates.command' file in Applications > Python 3.x, "
+                "then try again.")
+        raise CanvasError(f"Couldn't reach Canvas ({reason}).")
+    except OSError as error:      # e.g. the connection timed out
+        raise CanvasError(f"Couldn't reach Canvas ({error}).")
+
+
 def fetch_all(path, token):
     """GET every page of a Canvas API list and return all items."""
     url = f"{BASE_URL}/api/v1/{path}"
     items = []
     while url:
-        request = urllib.request.Request(
-            url, headers={"Authorization": f"Bearer {token}"})
-        try:
-            with urllib.request.urlopen(request, timeout=20) as response:
-                items.extend(json.load(response))
-                url = next_link(response.headers.get("Link"))
-        except urllib.error.HTTPError as error:
-            if error.code == 401:
-                raise CanvasError("Canvas rejected the token. It may be wrong "
-                                  "or expired, so generate a new one.")
-            raise CanvasError(f"Canvas returned an error ({error.code}).")
-        except urllib.error.URLError as error:
-            reason = str(error.reason)
-            if "CERTIFICATE_VERIFY_FAILED" in reason:
-                raise CanvasError(
-                    "Python can't verify Canvas's security certificate. On a "
-                    "Mac with Python from python.org, open the 'Install "
-                    "Certificates.command' file in Applications > Python 3.x, "
-                    "then try again.")
-            raise CanvasError(f"Couldn't reach Canvas ({reason}).")
+        with open_url(url, token) as response:
+            items.extend(json.load(response))
+            url = next_link(response.headers.get("Link"))
     return items
 
 
@@ -107,13 +121,105 @@ def short_course_name(course):
     return TERM_PREFIX.sub("", name).strip() or name
 
 
+def grade_weights(groups, weighted):
+    """Percent of the course grade each assignment is worth.
+
+    groups is Canvas's assignment groups list (with assignments included).
+    If the course uses weighted groups (e.g. Tests 45%, Homework 10%), an
+    assignment is worth its group's weight times its share of the group's
+    points. Otherwise it's simply its share of all the course's points.
+    """
+    def counted(a):
+        return (a.get("points_possible") or 0) > 0 \
+            and not a.get("omit_from_final_grade")
+
+    weights = {}
+    group_points = {g["id"]: sum(a["points_possible"] for a in
+                                 g.get("assignments", []) if counted(a))
+                    for g in groups}
+    if weighted:
+        total_weight = sum(g.get("group_weight") or 0 for g in groups
+                           if group_points[g["id"]])
+        if not total_weight:
+            return weights
+        for g in groups:
+            for a in g.get("assignments", []):
+                if counted(a):
+                    weights[a["id"]] = ((g.get("group_weight") or 0)
+                                        / total_weight * 100
+                                        * a["points_possible"]
+                                        / group_points[g["id"]])
+    else:
+        total = sum(group_points.values())
+        for g in groups:
+            for a in g.get("assignments", []):
+                if counted(a) and total:
+                    weights[a["id"]] = a["points_possible"] / total * 100
+    return weights
+
+
+def read_syllabus(course, token):
+    """All the syllabus text we can get for a course.
+
+    That's the Canvas syllabus page, plus files it links to: Canvas files
+    (Word, or PDF if pypdf is installed) and web pages.
+    """
+    body = course.get("syllabus_body") or ""
+    texts = [syllabus.html_to_text(body)]
+    canvas_files = re.findall(
+        r'data-api-endpoint="([^"]+/api/v1/courses/\d+/files/\d+)"', body)
+    other_links = [u for u in re.findall(r'href="(https?://[^"]+)"', body)
+                   if not u.startswith(BASE_URL)
+                   and re.search(r"\.(html?|pdf|docx)$", u, re.IGNORECASE)]
+    for endpoint in canvas_files[:3]:
+        with open_url(endpoint, token) as response:
+            meta = json.load(response)
+        if (meta.get("size") or 0) > 15_000_000:
+            continue
+        with open_url(meta["url"]) as response:
+            text = syllabus.file_to_text(meta.get("display_name", ""),
+                                         response.read())
+        if text:
+            texts.append(text)
+    for url in other_links[:2]:
+        with open_url(url) as response:
+            text = syllabus.file_to_text(url.split("?")[0], response.read())
+        if text:
+            texts.append(text)
+    return "\n\n".join(texts)
+
+
+def update_policy(work, course, name, token, read):
+    """Look for an attendance rule in the course syllabus, if it changed.
+
+    Returns True if there's a new suggestion for you to review.
+    Never raises: a syllabus we can't read must not stop the deadline sync.
+    """
+    body = course.get("syllabus_body") or ""
+    fingerprint = hashlib.sha1(body.encode()).hexdigest()[:12]
+    policy = work["policies"].get(name, {})
+    if policy.get("checked") == fingerprint or \
+            policy.get("status") in ("accepted", "dismissed"):
+        return False
+    try:
+        found = syllabus.find_absence_policy(read(course, token))
+    except Exception:          # bad file, network hiccup, unreadable PDF...
+        return False
+    if found is None:
+        work["policies"][name] = {"status": "none", "checked": fingerprint}
+        return False
+    work["policies"][name] = {"status": "suggested", "checked": fingerprint,
+                              **found}
+    return True
+
+
 def is_submitted(assignment):
     submission = assignment.get("submission") or {}
     return (submission.get("workflow_state") in ("submitted", "graded")
             or bool(submission.get("submitted_at")))
 
 
-def sync(data, token, fetch=fetch_all, tz=None):
+def sync(data, token, fetch=fetch_all, tz=None, read=read_syllabus):
     """Update data with Canvas deadlines. Returns counts of what changed.
 
     Deadlines are labelled with the course code (like MATH 1241), but no
@@ -125,16 +231,25 @@ def sync(data, token, fetch=fetch_all, tz=None):
     network error halfway through leaves your data exactly as it was.
     """
     work = copy.deepcopy(data)
-    counts = {"added": 0, "updated": 0, "unchanged": 0, "removed": 0}
+    counts = {"added": 0, "updated": 0, "unchanged": 0, "removed": 0,
+              "new_policies": []}
     seen = set()
 
-    for course in fetch("courses?enrollment_state=active&per_page=100", token):
+    courses = fetch("courses?enrollment_state=active&per_page=100"
+                    "&include%5B%5D=syllabus_body", token)
+    for course in courses:
         if not (course.get("name") or "").strip() \
                 or course.get("access_restricted_by_date"):
             continue
         name = short_course_name(course)
         if not name:
             continue
+        groups = fetch(f"courses/{course['id']}/assignment_groups"
+                       f"?include%5B%5D=assignments&per_page=100", token)
+        weights = grade_weights(groups,
+                                course.get("apply_assignment_group_weights"))
+        if update_policy(work, course, name, token, read):
+            counts["new_policies"].append(name)
         for bucket in ("overdue", "future"):
             assignments = fetch(
                 f"courses/{course['id']}/assignments?bucket={bucket}"
@@ -148,7 +263,8 @@ def sync(data, token, fetch=fetch_all, tz=None):
                 seen.add(source_id)
                 title = (a.get("name") or "").strip() or "Untitled"
                 result = logic.sync_deadline(work, source_id, title, name,
-                                             due_date_local(a["due_at"], tz))
+                                             due_date_local(a["due_at"], tz),
+                                             weights.get(a["id"]))
                 counts[result] += 1
 
     # Anything imported earlier that Canvas no longer lists (submitted,
@@ -162,9 +278,14 @@ def sync(data, token, fetch=fetch_all, tz=None):
 
 
 def describe(counts):
-    return (f"Canvas sync done: {counts['added']} new, "
+    text = (f"Canvas sync done: {counts['added']} new, "
             f"{counts['updated']} updated, {counts['removed']} removed, "
             f"{counts['unchanged']} unchanged.")
+    if counts.get("new_policies"):
+        text += ("\nFound attendance rules in the syllabus for: "
+                 + ", ".join(counts["new_policies"])
+                 + ". Review them from the menu (Syllabus attendance rules).")
+    return text
 
 
 def main():

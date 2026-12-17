@@ -11,14 +11,17 @@ NEW_YORK = timezone(timedelta(hours=-5))   # EST, fixed so tests don't depend on
 class FakeCanvas:
     """Pretends to be Canvas: returns canned data instead of using the internet."""
 
-    def __init__(self, courses, assignments):
+    def __init__(self, courses, assignments, groups=None):
         self.courses = courses
         self.assignments = assignments   # {(course_id, bucket): [...]}
+        self.groups = groups or {}       # {course_id: [assignment groups]}
 
     def __call__(self, path, token):
         if path.startswith("courses?"):
             return self.courses
         course_id = int(path.split("/")[1])
+        if "/assignment_groups" in path:
+            return self.groups.get(course_id, [])
         bucket = path.split("bucket=")[1].split("&")[0]
         return self.assignments.get((course_id, bucket), [])
 
@@ -28,8 +31,13 @@ def assignment(id, name, due_at, state="unsubmitted"):
             "submission": {"workflow_state": state, "submitted_at": None}}
 
 
-def run(data, fake):
-    return canvas_sync.sync(data, "fake-token", fetch=fake, tz=NEW_YORK)
+def fake_syllabus(course, token):
+    return course.get("syllabus_text", "")
+
+
+def run(data, fake, read=fake_syllabus):
+    return canvas_sync.sync(data, "fake-token", fetch=fake, tz=NEW_YORK,
+                            read=read)
 
 
 def basic_canvas():
@@ -152,3 +160,114 @@ def test_token_read_from_file(monkeypatch, tmp_path):
     token_file.write_text("abc123\n")
     monkeypatch.setattr(canvas_sync, "TOKEN_FILE", str(token_file))
     assert canvas_sync.get_token() == "abc123"
+
+
+# ---------- grade weights ----------
+
+def test_weighted_groups():
+    groups = [
+        {"id": 1, "group_weight": 60, "assignments": [
+            {"id": 10, "points_possible": 100}, {"id": 11, "points_possible": 100}]},
+        {"id": 2, "group_weight": 40, "assignments": [
+            {"id": 20, "points_possible": 10},
+            {"id": 21, "points_possible": 0},                       # ungraded
+            {"id": 22, "points_possible": 30, "omit_from_final_grade": True}]},
+        {"id": 3, "group_weight": 0, "assignments": []},
+    ]
+    w = canvas_sync.grade_weights(groups, weighted=True)
+    assert w == {10: 30.0, 11: 30.0, 20: 40.0}
+
+
+def test_weights_are_rescaled_when_groups_are_empty():
+    # Only one group has assignments yet, so it counts for everything so far
+    groups = [{"id": 1, "group_weight": 25, "assignments": [
+                  {"id": 10, "points_possible": 50}]},
+              {"id": 2, "group_weight": 75, "assignments": []}]
+    assert canvas_sync.grade_weights(groups, weighted=True) == {10: 100.0}
+
+
+def test_unweighted_course_uses_points():
+    groups = [{"id": 1, "group_weight": 0, "assignments": [
+                  {"id": 10, "points_possible": 25}, {"id": 11, "points_possible": 75}]}]
+    assert canvas_sync.grade_weights(groups, weighted=False) == {10: 25.0, 11: 75.0}
+
+
+def test_sync_stores_grade_weight_on_deadlines():
+    fake = basic_canvas()
+    fake.courses[0]["apply_assignment_group_weights"] = True
+    fake.groups = {1: [{"id": 1, "group_weight": 100, "assignments": [
+        {"id": 10, "points_possible": 30}, {"id": 13, "points_possible": 70}]}]}
+    data = logic.new_data()
+    run(data, fake)
+    assert logic.find_deadline(data, "canvas:10")["weight"] == 30.0
+    assert logic.find_deadline(data, "canvas:13")["weight"] == 70.0
+
+
+# ---------- syllabus attendance rules ----------
+
+def test_sync_suggests_policy_but_does_not_apply_it():
+    fake = basic_canvas()
+    fake.courses[0]["syllabus_body"] = "<p>v1</p>"
+    fake.courses[0]["syllabus_text"] = "Each student has 3 absences total."
+    data = logic.new_data()
+    counts = run(data, fake)
+    assert counts["new_policies"] == ["ITSC 1212"]
+    assert data["policies"]["ITSC 1212"]["max_absences"] == 3
+    assert data["subjects"] == {}                 # nothing used until you accept
+    assert "Review them" in canvas_sync.describe(counts)
+
+
+def test_syllabus_is_not_read_again_until_it_changes():
+    fake = basic_canvas()
+    fake.courses[0]["syllabus_body"] = "<p>v1</p>"
+    reads = []
+
+    def counting_reader(course, token):
+        reads.append(course["id"])
+        return "No attendance policy."
+
+    data = logic.new_data()
+    run(data, fake, counting_reader)
+    run(data, fake, counting_reader)
+    assert reads.count(1) == 1
+    fake.courses[0]["syllabus_body"] = "<p>v2</p>"
+    run(data, fake, counting_reader)
+    assert reads.count(1) == 2
+
+
+def test_accepted_policy_is_never_overwritten():
+    fake = basic_canvas()
+    fake.courses[0]["syllabus_body"] = "<p>v1</p>"
+    fake.courses[0]["syllabus_text"] = "More than 4 absences lowers your grade."
+    data = logic.new_data()
+    run(data, fake)
+    logic.accept_policy(data, "ITSC 1212")
+    fake.courses[0]["syllabus_body"] = "<p>v2</p>"
+    fake.courses[0]["syllabus_text"] = "Each student has 1 absence total."
+    run(data, fake)
+    assert data["subjects"]["ITSC 1212"]["max_absences"] == 4
+
+
+def test_unreadable_syllabus_does_not_break_sync():
+    def broken_reader(course, token):
+        raise canvas_sync.CanvasError("Couldn't reach Canvas.")
+
+    data = logic.new_data()
+    counts = run(data, basic_canvas(), broken_reader)
+    assert counts["added"] == 2
+
+
+def test_token_is_only_sent_to_canvas(monkeypatch):
+    sent = {}
+
+    def fake_urlopen(request, timeout):
+        sent[request.full_url] = request.get_header("Authorization")
+        return None
+
+    monkeypatch.setattr(canvas_sync.urllib.request, "urlopen", fake_urlopen)
+    canvas_sync.open_url(canvas_sync.BASE_URL + "/api/v1/x", "secret")
+    canvas_sync.open_url("https://example.com/syllabus.pdf", "secret")
+    canvas_sync.open_url(canvas_sync.BASE_URL + ".evil.com/x", "secret")
+    assert sent[canvas_sync.BASE_URL + "/api/v1/x"] == "Bearer secret"
+    assert sent["https://example.com/syllabus.pdf"] is None
+    assert sent[canvas_sync.BASE_URL + ".evil.com/x"] is None

@@ -25,6 +25,8 @@ def load_data(path=DEFAULT_PATH):
         data["subjects"].update(raw["subjects"])
         data["deadlines"].extend(raw.get("deadlines", []))
         data["timetable"].update(raw.get("timetable", {}))
+        data["log"].extend(raw.get("log", []))
+        data["policies"].update(raw.get("policies", {}))
         data["meta"].update(raw.get("meta", {}))
     else:
         # oldest format: the file was just the subjects dictionary
@@ -33,5 +35,9 @@ def load_data(path=DEFAULT_PATH):
 
 
 def save_data(data, path=DEFAULT_PATH):
-    with open(path, "w") as f:
+    # Write to a temporary file, then swap it in, so the Mac widget (or a
+    # crash) never sees a half-written data.json.
+    temp = os.fspath(path) + ".tmp"
+    with open(temp, "w") as f:
         json.dump(data, f, indent=2)
+    os.replace(temp, path)
